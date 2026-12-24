@@ -1177,7 +1177,7 @@ runs:
 
     - name: Add SukiSU-Nova
       shell: bash
-      if: ${{ inputs.ksu_type == 'SukiSU-Nova' }}
+      if: false ### ${{ inputs.ksu_type == 'SukiSU-Nova' }}
       run: |
         set -euo pipefail
         echo "::group::Add SukiSU-Nova"
@@ -1538,7 +1538,7 @@ runs:
 
     - name: Add FinaSU
       shell: bash
-      if: ${{ inputs.ksu_type == 'FinaSU' }}
+      if: false ### ${{ inputs.ksu_type == 'FinaSU' }}
       env:
         KSU_CERT_SIZE: ${{ inputs.ksu_cert_size }}
         KSU_CERT_HASH: ${{ inputs.ksu_cert_hash }}
