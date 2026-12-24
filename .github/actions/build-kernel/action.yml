@@ -1177,7 +1177,7 @@ runs:
 
     - name: Add SukiSU-Nova
       shell: bash
-      if: false ### ${{ inputs.ksu_type == 'SukiSU-Nova' }}
+      if: ${{ inputs.ksu_type == 'SukiSU-Nova' }}
       run: |
         set -euo pipefail
         echo "::group::Add SukiSU-Nova"
@@ -1743,7 +1743,7 @@ runs:
 
     - name: Apply SUSFS Patches
       shell: bash
-      if: ${{ env.OP_SUSFS == 'true' }}
+      if: false ### ${{ env.OP_SUSFS == 'true' }}
       run: |
         set -euo pipefail
         echo "::group::Apply SUSFS patches"
