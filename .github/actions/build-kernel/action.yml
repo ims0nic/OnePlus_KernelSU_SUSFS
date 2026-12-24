@@ -1538,7 +1538,7 @@ runs:
 
     - name: Add FinaSU
       shell: bash
-      if: false ### ${{ inputs.ksu_type == 'FinaSU' }}
+      if: ${{ inputs.ksu_type == 'FinaSU' }}
       env:
         KSU_CERT_SIZE: ${{ inputs.ksu_cert_size }}
         KSU_CERT_HASH: ${{ inputs.ksu_cert_hash }}
@@ -1743,7 +1743,7 @@ runs:
 
     - name: Apply SUSFS Patches
       shell: bash
-      if: false ### ${{ env.OP_SUSFS == 'true' }}
+      if: ${{ env.OP_SUSFS == 'true' }}
       run: |
         set -euo pipefail
         echo "::group::Apply SUSFS patches"
