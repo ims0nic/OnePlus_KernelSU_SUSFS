@@ -1,9 +1,13 @@
 #!/usr/bin/env python3
 """Small idempotent kernel-source fixes synced from WildKernels upstream."""
 
+import os
 import re
 import sys
 from pathlib import Path
+
+# Insert the native fragments verbatim so later vendor patches see the same context.
+COMPAT = Path(__file__).resolve().parents[2] / "kernel" / "compat"
 
 
 def log(message):
@@ -22,6 +26,44 @@ def read_version(root):
             return None
         values[key] = int(match.group(1))
     return values["VERSION"], values["PATCHLEVEL"], values["SUBLEVEL"]
+
+
+def restore_zone_mark_hook(root, version):
+    """Restore the A15 6.6.118 tracepoint required by the stock zram module."""
+    if version != (6, 6, 118) or os.environ.get("OP_ANDROID_VERSION", "android15") != "android15":
+        return
+
+    # Validate the whole port before writing. Some vendor trees already contain
+    # one or more of the declaration, call and export.
+    name = "android_vh_mm_get_zone_mark"
+    edits = (
+        ("include/trace/hooks/vmscan.h", f"DECLARE_HOOK({name},",
+         "#endif /* _TRACE_HOOK_VMSCAN_H */",
+         f"DECLARE_HOOK({name},\n"
+         "\tTP_PROTO(struct zone *zone, unsigned long *mark),\n"
+         "\tTP_ARGS(zone, mark));\n"),
+        ("mm/vmscan.c", f"trace_{name}(",
+         "if (zone_watermark_ok_safe(zone, order, mark, highest_zoneidx))",
+         f"trace_{name}(zone, &mark);\n\n"),
+        ("drivers/android/vendor_hooks.c", f"EXPORT_TRACEPOINT_SYMBOL_GPL({name});",
+         "EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_mm_customize_file_is_tiny);",
+         f"EXPORT_TRACEPOINT_SYMBOL_GPL({name});\n"),
+    )
+    pending = {}
+    for rel, marker, anchor, insert in edits:
+        path = root / rel
+        text = path.read_text(encoding="utf-8", errors="surrogateescape")
+        if re.search(r"^[ \t]*" + re.escape(marker), text, re.M):
+            continue
+        matches = list(re.finditer(r"^([ \t]*)" + re.escape(anchor) + r"$", text, re.M))
+        if len(matches) != 1:
+            raise ValueError(f"{rel}: expected one insertion point for {name}")
+        match = matches[0]
+        pos = match.start()
+        pending[path] = text[:pos] + match[1] + insert + text[pos:]
+    for path, text in pending.items():
+        path.write_text(text, encoding="utf-8", errors="surrogateescape", newline="\n")
+        log(f"restored {name} in {path.name}")
 
 
 def fix_task_struct_kabi(root, version):
@@ -46,17 +88,7 @@ def fix_task_struct_kabi(root, version):
         "\tANDROID_KABI_RESERVE(4);\n"
         "#endif\n"
     )
-    new = (
-        "\tANDROID_KABI_USE(1, unsigned int saved_state);\n"
-        "\tANDROID_KABI_USE(2, struct task_dma_buf_info *dmabuf_info);\n"
-        "#ifdef CONFIG_SLIM_SCHED\n"
-        "\tANDROID_KABI_USE(3, unsigned long sched_prop);\n"
-        "\tANDROID_KABI_USE(4, struct sched_ext_entity *scx);\n"
-        "#else\n"
-        "\tANDROID_KABI_RESERVE(3);\n"
-        "\tANDROID_KABI_RESERVE(4);\n"
-        "#endif\n"
-    )
+    new = (COMPAT / "task_struct_kabi.h").read_text(encoding="utf-8")
 
     if new in text:
         log("task_struct KABI alignment already applied")
@@ -118,28 +150,7 @@ def fix_mtk_firmware_dotdot(root, version, soc):
         log("MTK firmware dotdot layout not matched; skip")
         return
 
-    helper = (
-        "static bool name_is_confined_vendor_firmware(const char *name)\n"
-        "{\n"
-        "\tstatic const char * const allowed_roots[] = {\n"
-        "\t\t\"../../odm/firmware/\",\n"
-        "\t\t\"../odm/firmware/\",\n"
-        "\t};\n"
-        "\tsize_t i;\n"
-        "\n"
-        "\tfor (i = 0; i < ARRAY_SIZE(allowed_roots); i++) {\n"
-        "\t\tsize_t len = strlen(allowed_roots[i]);\n"
-        "\n"
-        "\t\tif (strncmp(name, allowed_roots[i], len) != 0)\n"
-        "\t\t\tcontinue;\n"
-        "\t\tif (strstr(name + len, \"..\") != NULL)\n"
-        "\t\t\treturn false;\n"
-        "\t\treturn true;\n"
-        "\t}\n"
-        "\n"
-        "\treturn false;\n"
-        "}\n\n"
-    )
+    helper = (COMPAT / "mtk_firmware.h").read_text(encoding="utf-8") + "\n"
     replacement = (
         "\tif (name_contains_dotdot(name) &&\n"
         "\t    !name_is_confined_vendor_firmware(name)) {"
@@ -205,6 +216,7 @@ def main():
         return 0
 
     log(f"kernel version: {version[0]}.{version[1]}.{version[2]}, soc: {soc or 'unknown'}")
+    restore_zone_mark_hook(root, version)
     fix_task_struct_kabi(root, version)
     drop_test_task_ux_export(root, version)
     fix_mtk_firmware_dotdot(root, version, soc)

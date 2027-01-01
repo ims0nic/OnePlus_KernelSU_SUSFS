@@ -19,55 +19,14 @@ import json
 import sys
 from pathlib import Path
 
+from device_schema import BOOL_FIELDS, CONFIG_ORDER, CONFIGURED_FIELDS, IDENTITY_FIELDS, SCHEMA
+
 try:
     import yaml
 except ImportError:
     sys.exit("PyYAML is required: pip install pyyaml")
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-
-# Field schema: ONE entry per config JSON key, in emission order.
-# To add a new feature flag: add ONE line here (position = JSON key order,
-# type "bool" for boolean flags) + its default value in devices.yml. Done.
-#   identity=True  -> per-device field, not layered from defaults
-#   type="bool"    -> coerced to a real boolean in generated JSON
-#   type="blacklist" -> special: resolved from blacklist_profiles (see render_config)
-SCHEMA = {
-    "model": {"identity": True},
-    "soc": {"identity": True},
-    "branch": {"identity": True},
-    "manifest": {"identity": True},
-    "android_version": {"identity": True},
-    "kernel_version": {"identity": True},
-    "os_version": {"identity": True},
-    "lto": {},
-    "zyc_compiler": {},
-    "c_compiler": {},
-    "rust_compiler": {},
-    "bindgen": {},
-    "rust_build": {"type": "bool"},
-    "disk_cleanup": {"type": "bool"},
-    "hmbird": {"type": "bool"},
-    "susfs": {"type": "bool"},
-    "opt": {"type": "bool"},
-    "ds": {"type": "bool"},
-    "bbg": {"type": "bool"},
-    "bbr": {"type": "bool"},
-    "bbr3": {"type": "bool"},
-    "ttl": {"type": "bool"},
-    "ip_set": {"type": "bool"},
-    "unicode": {"type": "bool"},
-    "ntsync": {"type": "bool"},
-    "sdp900ma": {"type": "bool"},
-    "usbadb_gate": {"type": "bool"},
-    "adios": {"type": "bool"},
-    "blacklist_modules": {"type": "blacklist"},
-}
-CONFIG_ORDER = list(SCHEMA)
-IDENTITY_FIELDS = [n for n, sp in SCHEMA.items() if sp.get("identity")]
-CONFIGURED_FIELDS = [n for n, sp in SCHEMA.items()
-                     if not sp.get("identity") and sp.get("type") != "blacklist"]
-BOOL_FIELDS = {n for n, sp in SCHEMA.items() if sp.get("type") == "bool"}
 
 HEADER = """\
 # devices.yml - SINGLE SOURCE OF TRUTH for device configs (configs/*/*.json).
@@ -137,18 +96,23 @@ def build_devices_data(root):
         extra, missing = set(cfg) - set(CONFIG_ORDER), set(CONFIG_ORDER) - set(cfg)
         if extra or missing:
             sys.exit(f"{path}: fields do not match SCHEMA (extra={sorted(extra)}, missing={sorted(missing)}); "
-                     "add/remove the field in SCHEMA in this script first")
+                     "add/remove the field in scripts/device_schema.py first")
 
     # Blacklist module lists shared by many devices become named profiles.
     bl_counts = collections.Counter(c["blacklist_modules"] for _, c in configs)
     max_bl = max(bl_counts.values())
     bl_profiles = {}
     blacklist_profiles = {}
-    for string, count in bl_counts.most_common():
+    for string, count in sorted(bl_counts.items(), key=lambda item: (-item[1], item[0])):
         if count < 2:
             continue
         socs = {c["soc"] for _, c in configs if c["blacklist_modules"] == string}
-        name = blacklist_profile_name(count, max_bl, socs)
+        # Counts can tie, and distinct module lists can share a set of SoCs.
+        base = blacklist_profile_name(count, max_bl, socs)
+        name, suffix = base, 2
+        while name in blacklist_profiles:
+            name = f"{base}-{suffix}"
+            suffix += 1
         bl_profiles[string] = name
         blacklist_profiles[name] = string
 
@@ -207,7 +171,8 @@ def build_devices_data(root):
 
     # Device entries: identity fields + device-level blacklist profile + overrides.
     devices = []
-    for path, cfg in sorted(configs, key=lambda pc: (pc[1]["os_version"], pc[1]["model"])):
+    ordered = sorted(configs, key=lambda pc: (pc[1]["os_version"], pc[1]["model"]))
+    for path, cfg in ordered:
         entry = {"filename": path.stem, **{f: cfg[f] for f in IDENTITY_FIELDS}}
         layer = branch_defaults.get(cfg["branch"], {})
         bl_name = bl_profiles.get(cfg["blacklist_modules"])
@@ -224,13 +189,18 @@ def build_devices_data(root):
             entry["overrides"] = overrides
         devices.append(entry)
 
-    return {
+    data = {
         "defaults": defaults,
         "kmi_defaults": kmi_defaults,
         "branch_defaults": branch_defaults,
         "blacklist_profiles": blacklist_profiles,
         "devices": devices,
     }
+    # Refuse a lossy --import before it can replace devices.yml.
+    for entry, (path, cfg) in zip(devices, ordered):
+        if render_config(entry, data)["blacklist_modules"] != cfg["blacklist_modules"]:
+            sys.exit(f"{path}: --import would change blacklist_modules")
+    return data
 
 
 def dump_devices_yml(root, data):
@@ -254,7 +224,11 @@ def render_config(entry, data):
         if field in IDENTITY_FIELDS:
             cfg[field] = s(entry[field])
         elif field == "blacklist_modules":
-            cfg[field] = merged.get("blacklist_modules") or profiles[merged.get("blacklist_profile", "common")]
+            blocked = merged.get("blacklist_modules") or profiles[merged.get("blacklist_profile", "common")]
+            keep = entry.get("keep_modules", [])
+            if not isinstance(keep, list) or not all(isinstance(m, str) and m for m in keep):
+                sys.exit(f"{entry['model']}: keep_modules must be a list of module names")
+            cfg[field] = ",".join(m for m in blocked.split(",") if m not in keep)
         elif field in BOOL_FIELDS:
             cfg[field] = as_bool(merged[field])
         else:
@@ -319,7 +293,7 @@ def main():
         unknown |= set(layer) - set(CONFIG_ORDER) - {"blacklist_profile"}
     if unknown:
         sys.exit(f"devices.yml uses field(s) not in SCHEMA: {sorted(unknown)}; "
-                 "add them to SCHEMA in this script first")
+                 "add them to SCHEMA in scripts/device_schema.py first")
     for entry in data.get("devices", []):
         available = set(data.get("defaults") or {})
         available |= set((data.get("kmi_defaults") or {}).get(
